@@ -18,6 +18,14 @@ make
 ./chip8
 ```
 
+## Tests
+Run the headless unit tests with:
+```
+make test
+```
+
+The test target covers CPU, memory, display, and keypad edge cases, plus bounded smoke checks against the local Timendus logo, Corax+, flags, quirks, keypad, and beep ROMs. It does not open an SDL window. ROM smoke checks confirm bounded execution and selected framebuffer/input behavior; they do not automatically interpret every visual PASS/FAIL screen.
+
 ## ROMs
 The emulator was tested using test ROMs from this [Chip-8 test suite](https://github.com/Timendus/chip8-test-suite).
 
