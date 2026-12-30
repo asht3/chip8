@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -148,27 +149,66 @@ void test_key_input_and_fx0a_wait_resume() {
     expect(fixture.cpu.is_waiting_for_key(), "Fx0A should report waiting when no key is down");
     expect_equal(0x200, fixture.cpu.get_pc(), "Fx0A should retry the same instruction while waiting");
 
-    fixture.input.set_key(0xB, true);
+    SDL_Event event{};
+    event.type = SDL_KEYDOWN;
+    event.key.keysym.sym = SDLK_c;
+    fixture.input.handle_input_sdl(event);
     fixture.execute(0xF10A);
-    expect(!fixture.cpu.is_waiting_for_key(), "Fx0A should clear its wait after accepting a key");
-    expect_equal(0x202, fixture.cpu.get_pc(), "Fx0A should advance once it accepts a key");
+    expect(fixture.cpu.is_waiting_for_key(), "Fx0A should keep waiting while the accepted key is held");
+    expect_equal(0x200, fixture.cpu.get_pc(), "Fx0A should remain on the instruction while the key is held");
+    fixture.execute(0xF10A);
+    expect_equal(0x200, fixture.cpu.get_pc(), "Repeated cycles must not finish Fx0A before key-up");
+
+    event.type = SDL_KEYUP;
+    fixture.input.handle_input_sdl(event);
+    fixture.execute(0xF10A);
+    expect(!fixture.cpu.is_waiting_for_key(), "Fx0A should complete after the accepted key is released");
+    expect_equal(0x202, fixture.cpu.get_pc(), "Fx0A should advance after key-up");
     expect_equal(0xB, fixture.read_registers()[1], "Fx0A should store the pressed key index");
 
-    fixture.input.set_key(0xB, false);
-    expect(!fixture.input.is_pressed(0xB), "Key-up should clear the key state");
+    Fixture quick_tap;
+    quick_tap.execute(0xF20A);
+    quick_tap.input.set_key(0x4, true);
+    quick_tap.input.set_key(0x4, false);
+    quick_tap.execute(0xF20A);
+    expect(!quick_tap.cpu.is_waiting_for_key(), "Fx0A should capture a press and release between CPU cycles");
+    expect_equal(0x202, quick_tap.cpu.get_pc(), "A quick key tap should complete Fx0A");
+    expect_equal(0x4, quick_tap.read_registers()[2], "Fx0A should preserve the quick-tapped key index");
+
+    Fixture preheld;
+    preheld.input.set_key(0xB, true);
+    preheld.execute(0xF30A);
+    preheld.execute(0xF30A);
+    expect(preheld.cpu.is_waiting_for_key(), "Fx0A should ignore a key held before entering the wait");
+    preheld.input.set_key(0xB, false);
+    preheld.input.set_key(0xB, true);
+    preheld.execute(0xF30A);
+    expect(preheld.cpu.is_waiting_for_key(), "Fx0A should wait for release after a fresh press");
+    preheld.input.set_key(0xB, false);
+    preheld.execute(0xF30A);
+    expect(!preheld.cpu.is_waiting_for_key(), "A fresh press followed by release should complete Fx0A");
 }
 
 void test_sdl_key_down_and_key_up_events() {
     Fixture fixture;
-    SDL_Event event{};
-    event.type = SDL_KEYDOWN;
-    event.key.keysym.sym = SDLK_x;
-    fixture.input.handle_input_sdl(event);
-    expect(fixture.input.is_pressed(0), "SDL key-down should set the mapped CHIP-8 key");
+    const std::array<std::pair<SDL_Keycode, uint8_t>, 16> keymap = {{
+        {SDLK_1, 0x1}, {SDLK_2, 0x2}, {SDLK_3, 0x3}, {SDLK_4, 0xC},
+        {SDLK_q, 0x4}, {SDLK_w, 0x5}, {SDLK_e, 0x6}, {SDLK_r, 0xD},
+        {SDLK_a, 0x7}, {SDLK_s, 0x8}, {SDLK_d, 0x9}, {SDLK_f, 0xE},
+        {SDLK_z, 0xA}, {SDLK_x, 0x0}, {SDLK_c, 0xB}, {SDLK_v, 0xF},
+    }};
 
-    event.type = SDL_KEYUP;
-    fixture.input.handle_input_sdl(event);
-    expect(!fixture.input.is_pressed(0), "SDL key-up should release the mapped CHIP-8 key");
+    for (const auto& mapping : keymap) {
+        SDL_Event event{};
+        event.type = SDL_KEYDOWN;
+        event.key.keysym.sym = mapping.first;
+        fixture.input.handle_input_sdl(event);
+        expect(fixture.input.is_pressed(mapping.second), "SDL key-down should set the mapped CHIP-8 key");
+
+        event.type = SDL_KEYUP;
+        fixture.input.handle_input_sdl(event);
+        expect(!fixture.input.is_pressed(mapping.second), "SDL key-up should release the mapped CHIP-8 key");
+    }
 }
 
 void test_memory_bounds_and_bcd() {
@@ -277,6 +317,51 @@ void test_local_keypad_rom_key_checks() {
     expect_equal(sknp_address + 4, fixture.cpu.get_pc(), "The ROM's ExA1 should skip for a released key");
 }
 
+void test_local_keypad_rom_getkey_waits_for_release() {
+    Fixture fixture;
+    fixture.memory.load_rom("roms/6-keypad.ch8", CPU().START_ADDRESS);
+    fixture.memory.write(0x1FF, 3);
+
+    bool saw_key_wait = false;
+    bool key_is_down = false;
+    bool key_was_released = false;
+    bool completed_getkey = false;
+    int held_cycles = 0;
+    uint16_t wait_pc = 0;
+
+    for (int cycle = 0; cycle < 4096; ++cycle) {
+        if (cycle % 15 == 0) {
+            fixture.display.set_vblank();
+        }
+
+        if (key_is_down && held_cycles >= 3) {
+            fixture.input.set_key(0xB, false);
+            key_is_down = false;
+            key_was_released = true;
+        }
+
+        fixture.cpu.execute_cycle(fixture.memory, fixture.display, fixture.input);
+
+        if (!saw_key_wait && fixture.cpu.is_waiting_for_key()) {
+            saw_key_wait = true;
+            wait_pc = fixture.cpu.get_pc();
+            fixture.input.set_key(0xB, true);
+            key_is_down = true;
+        } else if (key_is_down) {
+            ++held_cycles;
+        }
+
+        if (key_was_released && !fixture.cpu.is_waiting_for_key()) {
+            completed_getkey = true;
+            break;
+        }
+    }
+
+    expect(saw_key_wait, "Forced keypad option 3 should reach Fx0A within the cycle budget");
+    expect(completed_getkey, "The keypad ROM should complete Fx0A after scripted key-up");
+    expect_equal(wait_pc + 2, fixture.cpu.get_pc(), "The keypad ROM should resume after the Fx0A instruction");
+}
+
 void run_for_cycles(Fixture& fixture, int cycle_budget) {
     for (int cycle = 0; cycle < cycle_budget; ++cycle) {
         if (cycle % 15 == 0) {
@@ -343,6 +428,7 @@ int main() {
         {"register memory and timers", test_register_memory_round_trip_and_timers},
         {"display collision clipping and vblank", test_display_collision_clipping_and_vblank_retry},
         {"keypad ROM key checks", test_local_keypad_rom_key_checks},
+        {"keypad ROM Fx0A release", test_local_keypad_rom_getkey_waits_for_release},
         {"local Timendus display ROM smoke", test_local_timendus_display_roms_draw},
         {"local Timendus remaining ROM smoke", test_local_timendus_remaining_roms_execute_boundedly},
     };
